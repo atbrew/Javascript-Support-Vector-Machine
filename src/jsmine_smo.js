@@ -99,6 +99,11 @@
 
 
 
+// Smallest relative change in an alpha that counts as progress. It is much
+// smaller than the KKT tolerance because alphas shrink as the data gets larger:
+// for points hundreds of units apart they are around 1e-6.
+var JSMINE_STEP_EPSILON = 1e-7;
+
 function JSSMOTrainer(cvalue, max_iterations){
   validArgs(2, ['number','number']);
   this.c = cvalue;
@@ -113,11 +118,35 @@ function JSSMOModel(examples, binary_labeller, kernel){
   this.kernel = kernel;
   this.threshold = 0;
   this.examples = examples;
-  // initialize alpha to zero
+  // True once training has stopped because no example violates the KKT conditions,
+  // false if it ran out of passes first.
+  this.converged = false;
+  // Error cache: errors[i] is the SVM output for example i minus its label.
+  this.errors = new Array();
+  // Kernel cache: kernel_rows[i][k] is kernel(examples[i], examples[k]), filled on demand.
+  this.kernel_rows = new Array();
+  // initialize alpha to zero, so every output is 0 and every error is -label
   for(var i = 0; i < examples.length; i++){
     this.alpha[i] = 0;
+    this.errors[i] = binary_labeller(examples[i]) ? -1 : 1;
   }
 }
+
+/**
+ * Kernel values between example i and every training example, computed once.
+ * @param {number} i - Index of the example.
+ * @returns {number[]} One kernel value per training example.
+ */
+JSSMOModel.prototype.kernelRow = function(i) {
+  if (!this.kernel_rows[i]) {
+    var row = new Array();
+    for (var k = 0; k < this.examples.length; k++) {
+      row[k] = this.kernel(this.examples[i], this.examples[k]);
+    }
+    this.kernel_rows[i] = row;
+  }
+  return this.kernel_rows[i];
+};
 
 JSSMOTrainer.prototype.train = function(training_examples, binary_labeller, kernel_function) {
   validArgs(3, ['array','function','function']);
@@ -153,6 +182,8 @@ JSSMOTrainer.prototype.train = function(training_examples, binary_labeller, kern
     }
     passes++;
   }
+  model.converged = num_changed === 0 && !examine_all;
+  this.finaliseThreshold(model, C);
   // Return the trained model
   return model;
 };
@@ -168,7 +199,7 @@ JSSMOTrainer.prototype.train = function(training_examples, binary_labeller, kern
 JSSMOTrainer.prototype.examineExample = function(j, model, C, tolerance) {
   var label_j = model.labeller(model.examples[j]) ? 1 : -1;
   var alpha_j = model.alpha[j];
-  var error_j = this.SVMOutput(model, j) - label_j;
+  var error_j = model.errors[j];
   var error_times_label_j = error_j * label_j;
 
   /**
@@ -185,9 +216,7 @@ JSSMOTrainer.prototype.examineExample = function(j, model, C, tolerance) {
     var i = -1, maxDelta = 0;
     for (var k = 0; k < N; k++) {
       if (model.alpha[k] > 0 && model.alpha[k] < C) {
-        var label_i = model.labeller(model.examples[k]) ? 1 : -1;
-        var error_i = this.SVMOutput(model, k) - label_i;
-        var delta = Math.abs(error_i - error_j);
+        var delta = Math.abs(model.errors[k] - error_j);
         if (delta > maxDelta) {
           maxDelta = delta;
           i = k;
@@ -224,14 +253,12 @@ JSSMOTrainer.prototype.examineExample = function(j, model, C, tolerance) {
  */
 JSSMOTrainer.prototype.takeStep = function(i, j, model, C, tolerance) {
   if (i === j) return 0;
-  var x_i = model.examples[i];
-  var x_j = model.examples[j];
-  var label_i = model.labeller(x_i) ? 1 : -1;
-  var label_j = model.labeller(x_j) ? 1 : -1;
+  var label_i = model.labeller(model.examples[i]) ? 1 : -1;
+  var label_j = model.labeller(model.examples[j]) ? 1 : -1;
   var alpha_i = model.alpha[i];
   var alpha_j = model.alpha[j];
-  var error_i = this.SVMOutput(model, i) - label_i;
-  var error_j = this.SVMOutput(model, j) - label_j;
+  var error_i = model.errors[i];
+  var error_j = model.errors[j];
   var label_product = label_i * label_j;
 
   // Compute upper and lower bounds for alpha_j
@@ -246,9 +273,11 @@ JSSMOTrainer.prototype.takeStep = function(i, j, model, C, tolerance) {
   if (lower_bound_alpha_j === upper_bound_alpha_j) return 0;
 
   // Compute kernel values
-  var k_ii = model.kernel(x_i, x_i);
-  var k_ij = model.kernel(x_i, x_j);
-  var k_jj = model.kernel(x_j, x_j);
+  var row_i = model.kernelRow(i);
+  var row_j = model.kernelRow(j);
+  var k_ii = row_i[i];
+  var k_ij = row_i[j];
+  var k_jj = row_j[j];
   var eta = 2 * k_ij - k_ii - k_jj;
 
   var new_alpha_j;
@@ -257,22 +286,31 @@ JSSMOTrainer.prototype.takeStep = function(i, j, model, C, tolerance) {
     if (new_alpha_j < lower_bound_alpha_j) new_alpha_j = lower_bound_alpha_j;
     else if (new_alpha_j > upper_bound_alpha_j) new_alpha_j = upper_bound_alpha_j;
   } else {
-    // Compute objective at lower and upper bounds
+    // The two examples are identical as far as the kernel can tell, so the
+    // objective is a straight line in alpha_j. Compute it at both bounds and
+    // take the smaller one: this form of the objective is minimised.
     var f_i = label_i * (error_i + model.threshold) - alpha_i * k_ii - label_product * alpha_j * k_ij;
     var f_j = label_j * (error_j + model.threshold) - label_product * alpha_i * k_ij - alpha_j * k_jj;
     var L_i = alpha_i + label_product * (alpha_j - lower_bound_alpha_j);
     var H_i = alpha_i + label_product * (alpha_j - upper_bound_alpha_j);
     var objL = L_i * f_i + lower_bound_alpha_j * f_j + 0.5 * L_i * L_i * k_ii + 0.5 * lower_bound_alpha_j * lower_bound_alpha_j * k_jj + label_product * lower_bound_alpha_j * L_i * k_ij;
     var objH = H_i * f_i + upper_bound_alpha_j * f_j + 0.5 * H_i * H_i * k_ii + 0.5 * upper_bound_alpha_j * upper_bound_alpha_j * k_jj + label_product * upper_bound_alpha_j * H_i * k_ij;
-    if (objL > objH + tolerance) new_alpha_j = lower_bound_alpha_j;
-    else if (objL < objH - tolerance) new_alpha_j = upper_bound_alpha_j;
+    if (objL < objH - JSMINE_STEP_EPSILON) new_alpha_j = lower_bound_alpha_j;
+    else if (objL > objH + JSMINE_STEP_EPSILON) new_alpha_j = upper_bound_alpha_j;
     else new_alpha_j = alpha_j;
   }
 
-  if (Math.abs(new_alpha_j - alpha_j) < tolerance * (new_alpha_j + alpha_j + tolerance)) return 0;
+  // Snap to the bounds so rounding does not leave an alpha a hair away from 0 or C
+  if (new_alpha_j < 1e-12 * C) new_alpha_j = 0;
+  else if (new_alpha_j > C * (1 - 1e-12)) new_alpha_j = C;
+
+  if (Math.abs(new_alpha_j - alpha_j) < JSMINE_STEP_EPSILON * (new_alpha_j + alpha_j + JSMINE_STEP_EPSILON)) return 0;
   var new_alpha_i = alpha_i + label_product * (alpha_j - new_alpha_j);
+  if (new_alpha_i < 1e-12 * C) new_alpha_i = 0;
+  else if (new_alpha_i > C * (1 - 1e-12)) new_alpha_i = C;
 
   // Update threshold (bias)
+  var old_threshold = model.threshold;
   var b_i = model.threshold + error_i + label_i * (new_alpha_i - alpha_i) * k_ii + label_j * (new_alpha_j - alpha_j) * k_ij;
   var b_j = model.threshold + error_j + label_i * (new_alpha_i - alpha_i) * k_ij + label_j * (new_alpha_j - alpha_j) * k_jj;
   if (0 < new_alpha_i && new_alpha_i < C) model.threshold = b_i;
@@ -283,9 +321,47 @@ JSSMOTrainer.prototype.takeStep = function(i, j, model, C, tolerance) {
   model.alpha[i] = new_alpha_i;
   model.alpha[j] = new_alpha_j;
 
-  // (Optional) Update error cache here if implemented
+  // Update the error cache for the new alphas and threshold
+  var change_i = label_i * (new_alpha_i - alpha_i);
+  var change_j = label_j * (new_alpha_j - alpha_j);
+  var threshold_change = model.threshold - old_threshold;
+  for (var k = 0; k < model.examples.length; k++) {
+    model.errors[k] += change_i * row_i[k] + change_j * row_j[k] - threshold_change;
+  }
 
   return 1;
+};
+
+/**
+ * Set the threshold from the final alphas. During training it only reflects the
+ * last pair that was optimized, which can be off when that pair ended at a bound.
+ * @param {JSSMOModel} model - The trained SVM model.
+ * @param {number} C - Regularization parameter.
+ */
+JSSMOTrainer.prototype.finaliseThreshold = function(model, C) {
+  var free_sum = 0, free_count = 0;
+  var lowest = -Infinity, highest = Infinity;
+  for (var i = 0; i < model.examples.length; i++) {
+    var is_positive = model.labeller(model.examples[i]);
+    // The threshold that would put example i exactly on its margin
+    var candidate = model.errors[i] + model.threshold;
+    if (model.alpha[i] > 0 && model.alpha[i] < C) {
+      free_sum += candidate;
+      free_count++;
+    } else if ((model.alpha[i] === 0) === Boolean(is_positive)) {
+      highest = Math.min(highest, candidate);
+    } else {
+      lowest = Math.max(lowest, candidate);
+    }
+  }
+  var threshold = model.threshold;
+  if (free_count > 0) threshold = free_sum / free_count;
+  else if (isFinite(lowest) && isFinite(highest)) threshold = (lowest + highest) / 2;
+
+  for (var i = 0; i < model.examples.length; i++) {
+    model.errors[i] -= threshold - model.threshold;
+  }
+  model.threshold = threshold;
 };
 
 /**

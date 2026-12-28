@@ -55,4 +55,57 @@ describe('JSSMOTrainer', () => {
     expect(trainer.predict(model, newExample3)).toBe(1);
     expect(trainer.predict(model, newExample4)).toBe(-1);
   });
+
+  const example = ([x, y, label]) => new JSMineSimpleData([x, y], label === 1);
+
+  // Relative gap between the primal and dual objectives. It is 0 only for the
+  // optimal solution, so it checks the answer without needing a second solver.
+  function dualityGap(model, C) {
+    const trainer = new JSSMOTrainer(C, 1);
+    let norm = 0, alphaSum = 0, loss = 0;
+    model.examples.forEach((e, i) => {
+      const y = e.label ? 1 : -1;
+      const output = trainer.SVMOutput(model, i);
+      norm += model.alpha[i] * y * (output + model.threshold);
+      alphaSum += model.alpha[i];
+      loss += Math.max(0, 1 - y * output);
+    });
+    const primal = norm / 2 + C * loss;
+    return (primal - (alphaSum - norm / 2)) / primal;
+  }
+
+  test('should reach the optimum when the classes overlap', () => {
+    const data = [
+      [1, 1, 1], [2, 1.5, 1], [-0.5, 0.2, 1], [1.5, -0.5, 1], [-1.2, -0.3, 1],
+      [-1, -1, -1], [-2, -0.5, -1], [0.6, 0.1, -1], [-1.5, 1, -1], [1.1, 0.4, -1],
+    ].map(example);
+    const model = new JSSMOTrainer(1, 1000).train(data, jsmine_simple_label, jsmine_linear_kernel);
+
+    expect(model.converged).toBe(true);
+    expect(dualityGap(model, 1)).toBeLessThan(0.01);
+  });
+
+  test('should use both alphas when opposite labels share a position', () => {
+    const data = [[1, 1, 1], [1, 1, -1]].map(example);
+    const model = new JSSMOTrainer(1, 100).train(data, jsmine_simple_label, jsmine_linear_kernel);
+
+    expect(model.alpha).toEqual([1, 1]);
+  });
+
+  test('should keep the error cache equal to the real errors', () => {
+    const data = [[2, 3, 1], [1, 0, -1], [4, 5, 1], [0, 2, -1], [1, 1, 1]].map(example);
+    const trainer = new JSSMOTrainer(1, 1000);
+    const model = trainer.train(data, jsmine_simple_label, jsmine_linear_kernel);
+
+    data.forEach((e, i) => {
+      expect(model.errors[i]).toBeCloseTo(trainer.SVMOutput(model, i) - (e.label ? 1 : -1), 8);
+    });
+  });
+
+  test('should report when it runs out of passes', () => {
+    const data = [[2, 3, 1], [1, 0, -1], [4, 5, 1], [0, 2, -1]].map(example);
+    const model = new JSSMOTrainer(10, 1).train(data, jsmine_simple_label, jsmine_linear_kernel);
+
+    expect(model.converged).toBe(false);
+  });
 });

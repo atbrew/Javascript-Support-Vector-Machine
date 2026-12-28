@@ -34,8 +34,6 @@ This is a **toy project** to implement a Support Vector Machine (SVM) from scrat
   - No save/load functionality for trained models.
 - **Performance Optimization:**
   - No optimizations for large datasets; this is not suitable for big data or real-time use.
-- **Error Cache:**
-  - The error cache for SMO is not implemented (could improve performance).
 - **Web Demo / UI:**
   - No interactive web demo or visualization (could be added for educational value).
 - **Robustness:**
