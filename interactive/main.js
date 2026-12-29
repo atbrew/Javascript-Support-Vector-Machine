@@ -2,13 +2,52 @@ const canvas = document.getElementById('svm-canvas');
 const ctx = canvas.getContext('2d');
 const trainBtn = document.getElementById('train-btn');
 const clearBtn = document.getElementById('clear-btn');
+const statusText = document.getElementById('status');
 
-let points = [];
+// The trainer works on coordinates measured from the canvas centre in units of
+// SCALE pixels. On raw pixels the kernel values reach hundreds of thousands, and
+// training can take far too many passes to settle when the classes overlap.
+const SCALE = 100;
+// High enough that points a straight line can separate normally are separated.
+const C = 100;
+const MAX_PASSES = 20000;
+
+const points = [];
 let svmModel = null;
 
 // Expose points for testing
 if (typeof window !== 'undefined') {
     window.points = points;
+}
+
+function toTraining(x, y) {
+    return [(x - canvas.width / 2) / SCALE, (y - canvas.height / 2) / SCALE];
+}
+
+function toPixels(data) {
+    return [data[0] * SCALE + canvas.width / 2, data[1] * SCALE + canvas.height / 2];
+}
+
+// Returns two pixel positions on the decision boundary w.x - b = 0, or null when
+// the weights are zero and there is no boundary.
+function boundaryLine(model) {
+    const w = [0, 0];
+    for (let i = 0; i < model.examples.length; i++) {
+        const y_i = model.labeller(model.examples[i]) ? 1 : -1;
+        w[0] += model.alpha[i] * y_i * model.examples[i].data[0];
+        w[1] += model.alpha[i] * y_i * model.examples[i].data[1];
+    }
+    if (Math.hypot(w[0], w[1]) < 1e-6) {
+        return null;
+    }
+
+    // Divide by the larger weight, so vertical boundaries can be drawn too
+    const topLeft = toTraining(0, 0);
+    const bottomRight = toTraining(canvas.width, canvas.height);
+    if (Math.abs(w[1]) >= Math.abs(w[0])) {
+        return [topLeft[0], bottomRight[0]].map(x => toPixels([x, (model.threshold - w[0] * x) / w[1]]));
+    }
+    return [topLeft[1], bottomRight[1]].map(y => toPixels([(model.threshold - w[1] * y) / w[0], y]));
 }
 
 function redraw() {
@@ -21,34 +60,25 @@ function redraw() {
     }
 
     if (svmModel) {
-        const w = { x: 0, y: 0 };
-        const b = svmModel.threshold;
-
         for (let i = 0; i < svmModel.examples.length; i++) {
             if (svmModel.alpha[i] > 0) {
-                const x_i = svmModel.examples[i].data;
-                const y_i = svmModel.labeller(svmModel.examples[i]) ? 1 : -1;
-                w.x += svmModel.alpha[i] * y_i * x_i[0];
-                w.y += svmModel.alpha[i] * y_i * x_i[1];
-
                 // Highlight support vectors
+                const p = toPixels(svmModel.examples[i].data);
                 ctx.beginPath();
-                ctx.arc(x_i[0], x_i[1], 10, 0, 2 * Math.PI);
+                ctx.arc(p[0], p[1], 10, 0, 2 * Math.PI);
                 ctx.strokeStyle = 'green';
                 ctx.stroke();
             }
         }
 
-        const x1 = 0;
-        const y1 = (-w.x * x1 + b) / w.y;
-        const x2 = canvas.width;
-        const y2 = (-w.x * x2 + b) / w.y;
-
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.strokeStyle = 'black';
-        ctx.stroke();
+        const line = boundaryLine(svmModel);
+        if (line) {
+            ctx.beginPath();
+            ctx.moveTo(line[0][0], line[0][1]);
+            ctx.lineTo(line[1][0], line[1][1]);
+            ctx.strokeStyle = 'black';
+            ctx.stroke();
+        }
     }
 }
 
@@ -74,9 +104,16 @@ canvas.addEventListener('click', (e) => {
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 function trainSVM() {
-    const data = points.map(p => new JSMineSimpleData([p.x, p.y], p.label === 1));
-    const trainer = new JSSMOTrainer(1.0, 100);
+    const data = points.map(p => new JSMineSimpleData(toTraining(p.x, p.y), p.label === 1));
+    const trainer = new JSSMOTrainer(C, MAX_PASSES);
     svmModel = trainer.train(data, jsmine_simple_label, jsmine_linear_kernel);
+    if (!boundaryLine(svmModel)) {
+        statusText.textContent = 'No straight line helps to separate these points.';
+    } else if (!svmModel.converged) {
+        statusText.textContent = 'Training stopped before it finished, so this line may not be the best one.';
+    } else {
+        statusText.textContent = '';
+    }
     redraw();
 }
 
@@ -85,8 +122,9 @@ trainBtn.addEventListener('click', () => {
 });
 
 clearBtn.addEventListener('click', () => {
-    points = [];
+    points.length = 0; // keep the same array, which is exposed on window
     svmModel = null;
+    statusText.textContent = '';
     trainBtn.style.display = 'none';
     redraw();
 });
